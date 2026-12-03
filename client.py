@@ -15,6 +15,28 @@ from cryptography.hazmat.backends import default_backend
 CLIENT_PRIVATE = "/var/lib/sirius-installer/.keys/client_private.pem"
 CLIENT_PUBLIC = "/var/lib/sirius-installer/.keys/client_public.pem"
 DEVICE_ID_PATH = Path("/var/lib/sirius-installer/device_id")
+DATA_MP = Path("/mnt/sirius-data")
+DATA_LABEL = os.environ.get("SIRIUS_DATA_LABEL", "SIRIUS_DATA")
+# Namespace for uuid5(device_id) from USB hardware / optional data partition.
+_DEVICE_ID_NS = uuid.UUID("6b1c0f2a-5d7e-4c3b-9a10-8f2e4d6c7b5a")
+_BOOT_MEDIUM_MOUNTS = (
+    "/cdrom",
+    "/run/live/medium",
+    "/lib/live/mount/medium",
+    "/run/live/rootfs",
+)
+_BAD_USB_SERIALS = {
+    "",
+    "0",
+    "0000",
+    "00000000",
+    "000000000000",
+    "0000000000000000",
+    "none",
+    "null",
+    "na",
+    "to be filled by o.e.m.",
+}
 AUTH_KEY_PATHS = [
     Path("/mnt/sirius-data/authentication-key.txt"),
     Path("/var/lib/sirius-installer/authentication-key.txt"),
@@ -29,22 +51,243 @@ def get_mac() -> str:
     return mac
 
 
-def ensure_device_id() -> str:
-    """Stable stick identity for live USB; created once and persisted."""
-    DEVICE_ID_PATH.parent.mkdir(parents=True, exist_ok=True)
-    if DEVICE_ID_PATH.is_file():
-        value = DEVICE_ID_PATH.read_text(encoding="utf-8").strip()
-        if value:
-            return value
-    value = str(uuid.uuid4())
-    DEVICE_ID_PATH.write_text(value + "\n", encoding="utf-8")
-    # Mirror onto data partition root when mounted.
-    data_mirror = Path("/mnt/sirius-data/device_id")
+def _sirius_data_mounted() -> bool:
+    """True only when SIRIUS_DATA is actually mounted (not a toram placeholder dir)."""
     try:
-        if Path("/mnt/sirius-data").is_dir():
-            data_mirror.write_text(value + "\n", encoding="utf-8")
+        r = subprocess.run(
+            ["findmnt", "-n", str(DATA_MP)],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        return r.returncode == 0 and bool((r.stdout or "").strip())
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _device_id_mirrors() -> tuple[Path, ...]:
+    return (
+        DATA_MP / "sirius-installer" / "device_id",
+        DATA_MP / "device_id",
+    )
+
+
+def _read_id_file(path: Path) -> str:
+    try:
+        if path.is_file():
+            value = path.read_text(encoding="utf-8").strip()
+            if value:
+                return value
     except OSError:
         pass
+    return ""
+
+
+def _persist_device_id(value: str) -> None:
+    """Cache device_id in RAM; also on SIRIUS_DATA when that partition exists."""
+    DEVICE_ID_PATH.parent.mkdir(parents=True, exist_ok=True)
+    DEVICE_ID_PATH.write_text(value + "\n", encoding="utf-8")
+    if not _sirius_data_mounted():
+        return
+    for mirror in _device_id_mirrors():
+        try:
+            mirror.parent.mkdir(parents=True, exist_ok=True)
+            mirror.write_text(value + "\n", encoding="utf-8")
+        except OSError:
+            continue
+
+
+def _run_txt(cmd: list[str], timeout: float = 5.0) -> str:
+    try:
+        r = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return (r.stdout or "").strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _blkid_value(device: str, key: str) -> str:
+    return _run_txt(["blkid", "-s", key, "-o", "value", device])
+
+
+def _parent_disk(node: str) -> str:
+    """/dev/sdb1 → /dev/sdb ; /dev/nvme0n1p2 → /dev/nvme0n1."""
+    if not node:
+        return ""
+    name = Path(node).name
+    pk = _run_txt(["lsblk", "-no", "PKNAME", node], timeout=3)
+    if pk:
+        return f"/dev/{pk}"
+    # Fallback: strip partition suffix.
+    if name.startswith("nvme") or name.startswith("mmcblk"):
+        base = name.split("p")[0]
+        return f"/dev/{base}" if base else node
+    trimmed = name.rstrip("0123456789")
+    return f"/dev/{trimmed}" if trimmed and trimmed != name else node
+
+
+def _boot_medium_source() -> str:
+    """Block device backing the live ISO/casper medium (partition or disk)."""
+    for mp in _BOOT_MEDIUM_MOUNTS:
+        src = _run_txt(["findmnt", "-n", "-o", "SOURCE", mp], timeout=3)
+        if src and src.startswith("/dev/"):
+            return src.split("[", 1)[0]
+    # iso9660 / UDF often still visible after toram copy.
+    try:
+        r = subprocess.run(
+            ["findmnt", "-n", "-o", "SOURCE,FSTYPE"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        for line in (r.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].lower() in ("iso9660", "udf") and parts[0].startswith("/dev/"):
+                return parts[0].split("[", 1)[0]
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ""
+
+
+def _udevadm_props(device: str) -> dict[str, str]:
+    out = _run_txt(["udevadm", "info", "--query=property", f"--name={device}"], timeout=5)
+    props: dict[str, str] = {}
+    for line in out.splitlines():
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        props[k.strip()] = v.strip()
+    return props
+
+
+def _usb_serial_usable(serial: str) -> bool:
+    s = (serial or "").strip()
+    if not s:
+        return False
+    if s.lower() in _BAD_USB_SERIALS:
+        return False
+    if set(s) <= {"0"}:
+        return False
+    return True
+
+
+def _stable_id_from_boot_usb() -> str:
+    """Deterministic id from the USB stick hardware — survives Rufus/ISO reflash.
+
+    Reflash overwrites partitions/filesystems, but not the controller serial
+    exposed by udev / sysfs.
+    """
+    src = _boot_medium_source()
+    disk = _parent_disk(src) if src else ""
+    candidates = [d for d in (disk, src) if d]
+    # Enrich with the matching /dev/disk/by-id/usb-* node for the boot disk only
+    # (do not pick some other thumb drive on the machine).
+    by_id = Path("/dev/disk/by-id")
+    if disk and by_id.is_dir():
+        try:
+            disk_real = str(Path(disk).resolve())
+        except OSError:
+            disk_real = disk
+        for link in sorted(by_id.glob("usb-*")):
+            if "-part" in link.name:
+                continue
+            try:
+                target = str(link.resolve())
+            except OSError:
+                continue
+            if target == disk_real and target not in candidates:
+                candidates.insert(0, target)
+
+    for dev in candidates:
+        props = _udevadm_props(dev)
+        bus = (props.get("ID_BUS") or "").lower()
+        # Accept USB bus, or any node with a usb- style serial id.
+        serial = (
+            props.get("ID_SERIAL_SHORT")
+            or props.get("ID_USB_SERIAL_SHORT")
+            or ""
+        ).strip()
+        full = (props.get("ID_SERIAL") or props.get("ID_USB_SERIAL") or "").strip()
+        vendor = (props.get("ID_VENDOR") or props.get("ID_USB_VENDOR") or "").strip()
+        model = (props.get("ID_MODEL") or props.get("ID_USB_MODEL") or "").strip()
+        if bus and bus not in ("usb",) and not full.lower().startswith("usb-"):
+            # Skip internal SATA/NVMe when we only have a vague serial.
+            if not _usb_serial_usable(serial):
+                continue
+        if not _usb_serial_usable(serial) and not _usb_serial_usable(full):
+            continue
+        seed = "|".join(
+            [
+                "usb-hw",
+                vendor or "-",
+                model or "-",
+                serial or full,
+                full or "-",
+            ]
+        )
+        return str(uuid.uuid5(_DEVICE_ID_NS, seed.lower()))
+    return ""
+
+
+def _sirius_data_device() -> str:
+    return _run_txt(["blkid", "-L", DATA_LABEL])
+
+
+def _stable_id_from_data_partition() -> str:
+    """Optional: id from SIRIUS_DATA fs UUID (write_usb.sh only; wiped by reflash)."""
+    dev = _sirius_data_device()
+    if not dev and _sirius_data_mounted():
+        dev = _run_txt(["findmnt", "-n", "-o", "SOURCE", str(DATA_MP)], timeout=3)
+    if not dev:
+        return ""
+    seed = _blkid_value(dev, "UUID") or _blkid_value(dev, "PARTUUID")
+    if not seed:
+        return ""
+    return str(uuid.uuid5(_DEVICE_ID_NS, f"sirius-data:{seed}"))
+
+
+def ensure_device_id() -> str:
+    """Stable stick identity for distributed ISOs (Rufus-safe).
+
+    Preference:
+      1) cached file (this boot / optional SIRIUS_DATA)
+      2) USB *hardware* serial of the boot stick (survives reflash)
+      3) SIRIUS_DATA fs UUID if that extra partition exists
+      4) random UUID (last resort)
+    """
+    DEVICE_ID_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+    value = _read_id_file(DEVICE_ID_PATH)
+    if value:
+        _persist_device_id(value)
+        return value
+
+    if _sirius_data_mounted():
+        for mirror in _device_id_mirrors():
+            value = _read_id_file(mirror)
+            if value:
+                _persist_device_id(value)
+                return value
+
+    value = _stable_id_from_boot_usb()
+    if value:
+        _persist_device_id(value)
+        return value
+
+    value = _stable_id_from_data_partition()
+    if value:
+        _persist_device_id(value)
+        return value
+
+    value = str(uuid.uuid4())
+    _persist_device_id(value)
     return value
 
 
