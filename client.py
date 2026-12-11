@@ -498,7 +498,19 @@ def register_live(server_ip: str, activation_key: str, device_id: str, private_k
     return requests.post(url, json=payload, timeout=60)
 
 
-def authenticate_live(server_ip: str, device_id: str, private_key) -> requests.Response:
+def authenticate_live(
+    server_ip: str,
+    device_id: str,
+    private_key,
+    *,
+    stream: bool = False,
+    timeout: float | tuple[float, float] = (30, 120),
+) -> requests.Response:
+    """POST /authenticate. Default timeouts: 30s connect, 120s between chunks.
+
+    Use stream=True and iter_content when writing a ZIP — loading the whole
+    body into memory used to hang forever on flaky WAN paths.
+    """
     pub_pem = Path(CLIENT_PUBLIC).read_text(encoding="utf-8")
     auth_sig = sign_data(private_key, device_id)
     payload = {
@@ -508,7 +520,7 @@ def authenticate_live(server_ip: str, device_id: str, private_key) -> requests.R
         "client_kind": "live",
     }
     url = f"http://{server_ip}:3000/authenticate"
-    return requests.post(url, json=payload, timeout=600)
+    return requests.post(url, json=payload, timeout=timeout, stream=stream)
 
 
 def main():

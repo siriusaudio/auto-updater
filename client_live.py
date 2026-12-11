@@ -130,18 +130,54 @@ def main() -> int:
     if rc != 0:
         return rc
 
-    res = authenticate_live(server_ip, device_id, private_key)
-    ctype = res.headers.get("Content-Type", "")
-    if res.status_code == 403:
-        print("Authentication denied:", res.text)
-        return 3
-    if "zip" in ctype or res.content[:2] == b"PK":
-        Path(out_zip).parent.mkdir(parents=True, exist_ok=True)
-        Path(out_zip).write_bytes(res.content)
-        print(f"UPDATE_ZIP={out_zip}")
-        return 10
-    print("Authentication:", res.text)
-    return 0 if res.ok else 1
+    # Stream ZIP to disk with retries. A single buffered download used to stall
+    # for the full 600s timeout on lossy paths and leave the stick with no GUI.
+    import time
+
+    import requests
+
+    Path(out_zip).parent.mkdir(parents=True, exist_ok=True)
+    last_err = ""
+    for attempt in range(1, 4):
+        tmp = Path(f"{out_zip}.partial")
+        try:
+            res = authenticate_live(
+                server_ip, device_id, private_key, stream=True, timeout=(30, 120)
+            )
+            if res.status_code == 403:
+                print("Authentication denied:", res.text)
+                return 3
+            ctype = res.headers.get("Content-Type", "")
+            # Peek first bytes without buffering the whole body.
+            raw = res.raw
+            first = raw.read(2)
+            if first != b"PK" and "zip" not in ctype:
+                rest = first + raw.read()
+                text = rest.decode("utf-8", errors="replace")
+                print("Authentication:", text or res.reason)
+                return 0 if res.ok else 1
+            with tmp.open("wb") as fh:
+                if first:
+                    fh.write(first)
+                while True:
+                    chunk = raw.read(256 * 1024)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+            tmp.replace(out_zip)
+            print(f"UPDATE_ZIP={out_zip} (attempt {attempt})")
+            return 10
+        except (requests.RequestException, OSError) as exc:
+            last_err = str(exc)
+            print(f"authenticate download attempt {attempt} failed: {exc}")
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if attempt < 3:
+                time.sleep(3 * attempt)
+    print(f"authenticate download failed after retries: {last_err}")
+    return 1
 
 
 if __name__ == "__main__":
