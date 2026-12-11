@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Live USB client: device_id identity, trial key issuance, authenticate → ZIP only.
+"""Live USB client: device_id identity, authenticate → gate or full ZIP.
 
 Does NOT run install.sh; sirius-live-update.sh applies install_live.sh into RAM.
+Trial email registration is done by the gate GUI via /request_trial.
 """
 from __future__ import annotations
 
@@ -16,7 +17,6 @@ from client import (
     ensure_keys,
     read_activation_key,
     register_live,
-    request_trial,
     CLIENT_PRIVATE,
 )
 
@@ -28,42 +28,55 @@ def _write_marker(payload: dict) -> None:
     MARKER.write_text(json.dumps(payload) + "\n", encoding="utf-8")
 
 
+def _read_marker() -> dict:
+    try:
+        if MARKER.is_file():
+            data = json.loads(MARKER.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except (OSError, json.JSONDecodeError, TypeError):
+        pass
+    return {}
+
+
 def ensure_registered(server_ip: str, private_key, device_id: str) -> int:
-    """Ensure server has a license for this stick.
+    """Ensure keys exist; paid sticks register with activation key.
 
-    No local activation key → /request_trial (issues key + starts 15-day trial).
-    Pre-seeded key → /register as live (full license, no trial).
+    Public ISO sticks do NOT call /request_trial here — authenticate bootstraps
+    a pending_email license and returns the gate package until email is confirmed.
     """
-    if MARKER.is_file() and Path(CLIENT_PRIVATE).is_file():
-        return 0
-
     key = read_activation_key()
     if not key:
-        print("no activation key — requesting 15-day trial")
-        try:
-            data = request_trial(server_ip, device_id, private_key)
-        except Exception as e:
-            print(f"request_trial failed: {e}", file=sys.stderr)
-            return 1
-        print("Trial:", json.dumps(data))
-        _write_marker(
-            {
-                "device_id": device_id,
-                "trial_expires_at": data.get("trial_expires_at"),
-                "activationKey": data.get("activationKey"),
-                "status": data.get("status"),
-            }
-        )
+        # Marker may already exist from a previous gate session; keep device_id.
+        marker = _read_marker()
+        if not marker.get("device_id"):
+            _write_marker({"device_id": device_id, "registration_status": "pending_email"})
+        print("no activation key — authenticate will deliver gate or full package")
         return 0
+
+    if MARKER.is_file() and Path(CLIENT_PRIVATE).is_file():
+        marker = _read_marker()
+        # Paid/full markers skip re-register; pending_* still authenticate fine.
+        if marker.get("status") in ("Registered", "Existing") or marker.get(
+            "registration_status"
+        ) == "full":
+            return 0
 
     print(f"registering with activation key (device_id={device_id})")
     res = register_live(server_ip, key, device_id, private_key)
     print("Registration:", res.status_code, res.text)
     if res.ok:
-        _write_marker({"device_id": device_id, "activationKey": key, "status": "Registered"})
+        _write_marker(
+            {
+                "device_id": device_id,
+                "activationKey": key,
+                "status": "Registered",
+                "registration_status": "full",
+                "email_confirmed": True,
+            }
+        )
         return 0
 
-    # Key already used or device already known — confirm with authenticate.
     try:
         err = res.json().get("error", res.text)
     except Exception:
@@ -71,13 +84,21 @@ def ensure_registered(server_ip: str, private_key, device_id: str) -> int:
     err_l = str(err).lower()
     if any(s in err_l for s in ("already", "used", "invalid")):
         probe = authenticate_live(server_ip, device_id, private_key)
-        if probe.status_code == 403:
+        if probe.status_code >= 400 and probe.content[:2] != b"PK":
             print("Authentication denied during ensure:", probe.text)
             return 3
         if probe.ok or probe.status_code == 200 or (
             "zip" in probe.headers.get("Content-Type", "") or probe.content[:2] == b"PK"
         ):
-            _write_marker({"device_id": device_id, "activationKey": key, "status": "Existing"})
+            _write_marker(
+                {
+                    "device_id": device_id,
+                    "activationKey": key,
+                    "status": "Existing",
+                    "registration_status": "full",
+                    "email_confirmed": True,
+                }
+            )
             return 0
     return 1
 
