@@ -17,25 +17,53 @@ from client import (
     ensure_keys,
     read_activation_key,
     register_live,
+    _sirius_data_mounted,
+    _write_text_fsync,
     CLIENT_PRIVATE,
+    DATA_MP,
 )
 
 MARKER = Path("/var/lib/sirius-installer/registered")
 
 
+def _marker_paths() -> list[Path]:
+    paths = [MARKER]
+    if _sirius_data_mounted():
+        paths.extend(
+            [
+                DATA_MP / "sirius-installer" / "registered",
+                DATA_MP / "registered",
+            ]
+        )
+    return paths
+
+
 def _write_marker(payload: dict) -> None:
-    MARKER.parent.mkdir(parents=True, exist_ok=True)
-    MARKER.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    """Write registration marker to RAM and SIRIUS_DATA mirrors when mounted."""
+    raw = json.dumps(payload) + "\n"
+    wrote = False
+    errors: list[str] = []
+    for path in _marker_paths():
+        try:
+            _write_text_fsync(path, raw)
+            wrote = True
+        except OSError as exc:
+            errors.append(f"{path}: {exc}")
+    if not wrote:
+        raise PermissionError(
+            "Cannot write registration marker (" + "; ".join(errors) + ")"
+        )
 
 
 def _read_marker() -> dict:
-    try:
-        if MARKER.is_file():
-            data = json.loads(MARKER.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-    except (OSError, json.JSONDecodeError, TypeError):
-        pass
+    for path in _marker_paths():
+        try:
+            if path.is_file():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except (OSError, json.JSONDecodeError, TypeError):
+            continue
     return {}
 
 

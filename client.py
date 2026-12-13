@@ -88,18 +88,39 @@ def _read_id_file(path: Path) -> str:
     return ""
 
 
+def _write_text_fsync(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
+
+
 def _persist_device_id(value: str) -> None:
     """Cache device_id in RAM; also on SIRIUS_DATA when that partition exists."""
     DEVICE_ID_PATH.parent.mkdir(parents=True, exist_ok=True)
-    DEVICE_ID_PATH.write_text(value + "\n", encoding="utf-8")
+    _write_text_fsync(DEVICE_ID_PATH, value + "\n")
     if not _sirius_data_mounted():
         return
     for mirror in _device_id_mirrors():
         try:
-            mirror.parent.mkdir(parents=True, exist_ok=True)
-            mirror.write_text(value + "\n", encoding="utf-8")
+            _write_text_fsync(mirror, value + "\n")
         except OSError:
             continue
+
+
+def _img_template_present() -> bool:
+    """True while factory SIRIUS_DATA still has the shared-image claim marker."""
+    if not _sirius_data_mounted():
+        return False
+    return (DATA_MP / "sirius-installer" / ".img_template").is_file()
+
+
+def _log_device_id(source: str, value: str) -> None:
+    print(f"ensure_device_id: source={source} device_id={value}", file=sys.stderr)
 
 
 def _run_txt(cmd: list[str], timeout: float = 5.0) -> str:
@@ -255,6 +276,27 @@ def _usb_serial_usable(serial: str) -> bool:
     return True
 
 
+def _usb_by_id_disks() -> list[str]:
+    """Whole-disk /dev/disk/by-id/usb-* nodes (toram-safe; no casper mounts needed)."""
+    by_id = Path("/dev/disk/by-id")
+    if not by_id.is_dir():
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for link in sorted(by_id.glob("usb-*")):
+        if "-part" in link.name:
+            continue
+        try:
+            target = str(link.resolve())
+        except OSError:
+            continue
+        if not target or target in seen:
+            continue
+        seen.add(target)
+        out.append(target)
+    return out
+
+
 def _stable_id_from_boot_usb() -> str:
     """Deterministic id from the USB stick hardware — survives Rufus/ISO reflash.
 
@@ -289,15 +331,55 @@ def _stable_id_from_boot_usb() -> str:
     return ""
 
 
+def _disk_partitions(disk: str) -> list[str]:
+    """Likely partition nodes for a whole-disk path."""
+    if not disk:
+        return []
+    name = Path(disk).name
+    if name.startswith("nvme") or name.startswith("mmcblk"):
+        return [disk] + [f"{disk}p{i}" for i in range(1, 5)]
+    trimmed = name.rstrip("0123456789")
+    base = trimmed if trimmed else name
+    return [disk] + [f"/dev/{base}{i}" for i in range(1, 5)]
+
+
+def _stable_id_from_any_usb_disk() -> str:
+    """Last-resort USB-hw id when casper mounts are gone and labels are missing.
+
+    Prefer a single USB disk. If several are present, prefer one that still
+    exposes a Sirius live label (SIRIUS_DATA / SIRIUS_MIN / ESP / iso9660).
+    """
+    disks = _usb_by_id_disks()
+    if not disks:
+        return ""
+    if len(disks) == 1:
+        return _stable_id_from_disk(disks[0])
+
+    preferred_labels = {DATA_LABEL.lower(), "sirius_min", "esp"}
+    for disk in disks:
+        for part in _disk_partitions(disk):
+            if not Path(part).exists():
+                continue
+            label = (_blkid_value(part, "LABEL") or "").lower()
+            fstype = (_blkid_value(part, "TYPE") or "").lower()
+            if label in preferred_labels or fstype in ("iso9660", "udf"):
+                value = _stable_id_from_disk(disk)
+                if value:
+                    return value
+    # Ambiguous multi-USB host with no Sirius labels — refuse to guess.
+    return ""
+
+
 def _sirius_data_device() -> str:
     return _run_txt(["blkid", "-L", DATA_LABEL])
 
 
 def _stable_id_from_data_partition() -> str:
-    """Legacy: id from SIRIUS_DATA fs UUID.
+    """Id from SIRIUS_DATA fs UUID (or PARTUUID).
 
-    Unsafe for ``dd`` of a pre-built .img — every stick clones the same ext4
-    UUID. Kept only to detect/remint that mistake; not used to mint new ids.
+    Unsafe for unclaimed factory ``.img`` clones (shared template UUID). After
+    ``claim_img_template`` randomizes the UUID it is unique per stick and is a
+    valid fallback when USB serial is missing.
     """
     dev = _sirius_data_device()
     if not dev and _sirius_data_mounted():
@@ -311,23 +393,27 @@ def _stable_id_from_data_partition() -> str:
 
 
 def _usb_hardware_device_id() -> str:
-    """USB controller serial — works under toram via SIRIUS_* labels."""
-    return _stable_id_from_boot_usb() or _stable_id_from_sirius_stick()
+    """USB controller serial — works under toram via labels or by-id scan."""
+    return (
+        _stable_id_from_boot_usb()
+        or _stable_id_from_sirius_stick()
+        or _stable_id_from_any_usb_disk()
+    )
 
 
 def ensure_device_id() -> str:
-    """Stable stick identity for distributed ISOs (Rufus-safe).
+    """Stable stick identity for distributed ISOs / .img (Rufus-safe).
 
     Preference:
       1) cached file, unless it was the cloned SIRIUS_DATA-UUID mistake
-      2) USB *hardware* serial (boot medium or SIRIUS_DATA/MIN parent disk)
-      3) random UUID (last resort)
-
-    Never mint from SIRIUS_DATA fs UUID — ``dd`` of the same .img duplicates it.
+      2) USB *hardware* serial (boot medium, SIRIUS_* disk, or by-id/usb-*)
+      3) claimed SIRIUS_DATA fs UUID (after .img_template claim)
+      4) random UUID (last resort)
     """
     DEVICE_ID_PATH.parent.mkdir(parents=True, exist_ok=True)
     usb_id = _usb_hardware_device_id()
     legacy_data_id = _stable_id_from_data_partition()
+    template = _img_template_present()
 
     def _cached() -> str:
         value = _read_id_file(DEVICE_ID_PATH)
@@ -345,18 +431,28 @@ def ensure_device_id() -> str:
     if value and usb_id and legacy_data_id and value == legacy_data_id and value != usb_id:
         value = usb_id
         _persist_device_id(value)
+        _log_device_id("remint-usb-hw", value)
         return value
     if value:
-        # Keep a good USB-serial cache; do not overwrite.
+        # Keep a good cache; do not overwrite with a new mint.
         _persist_device_id(value)
+        _log_device_id("cache", value)
         return value
 
     if usb_id:
         _persist_device_id(usb_id)
+        _log_device_id("usb-hw", usb_id)
         return usb_id
+
+    # After first-boot claim the FS UUID is unique — safe mint seed.
+    if legacy_data_id and not template:
+        _persist_device_id(legacy_data_id)
+        _log_device_id("sirius-data-uuid", legacy_data_id)
+        return legacy_data_id
 
     value = str(uuid.uuid4())
     _persist_device_id(value)
+    _log_device_id("random", value)
     return value
 
 
@@ -435,10 +531,17 @@ def request_trial(
     email: str = "",
     accepted_eula_version: str = "1.0",
     accepted_gdpr_version: str = "1.0",
+    accepted_aszf_version: str = "1.0",
+    language: str = "hu",
 ) -> dict:
     """Submit email + legal acceptance; trial starts only after confirm_email."""
     pub_pem = Path(CLIENT_PUBLIC).read_text(encoding="utf-8")
     signature = sign_data(private_key, device_id)
+    lang = (language or "hu").strip().lower()
+    if not lang.startswith("en"):
+        lang = "hu"
+    else:
+        lang = "en"
     payload = {
         "device_id": device_id,
         "publicKey": pub_pem,
@@ -448,6 +551,8 @@ def request_trial(
         "email": (email or "").strip(),
         "accepted_eula_version": accepted_eula_version,
         "accepted_gdpr_version": accepted_gdpr_version,
+        "accepted_aszf_version": accepted_aszf_version,
+        "language": lang,
     }
     url = f"http://{server_ip}:3000/request_trial"
     res = requests.post(url, json=payload, timeout=60)
