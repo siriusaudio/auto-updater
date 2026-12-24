@@ -1,11 +1,22 @@
 [Unit]
 Description=Sirius Audio Authenticate Service
-After=network.target
+# network.target is only "interfaces configured". Wi-Fi is often still down,
+# authenticate fails, and music starts on the previous install. Wait until the
+# machine can actually reach the update server.
+After=network-online.target
+Wants=network-online.target
+Before=sirius-music.service
 
 [Service]
-Type=simple
+# oneshot + RemainAfterExit: sirius-music-kick After= this unit waits until
+# authenticate and any package install have finished. Type=simple was treated
+# as started as soon as the script launched, so music came up on the old tree
+# and the later install left that process running.
+Type=oneshot
 User=siriusaudio_daemon
 ExecStart=/var/lib/sirius-installer/run_update.sh
+RemainAfterExit=yes
+TimeoutStartSec=0
 Restart=on-failure
 RestartSec=10
 
