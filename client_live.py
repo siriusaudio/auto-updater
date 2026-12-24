@@ -158,42 +158,50 @@ def main() -> int:
     if rc != 0:
         return rc
 
-    # Stream ZIP to disk with retries. A single buffered download used to stall
-    # for the full 600s timeout on lossy paths and leave the stick with no GUI.
+    # Stream ZIP to disk with retries. Never use Response.raw.read() here —
+    # after a small peek it can stall forever on some paths while iter_content
+    # finishes the same 20 MB package in under a second (no GUI until then).
     import time
 
     import requests
 
     Path(out_zip).parent.mkdir(parents=True, exist_ok=True)
     last_err = ""
-    for attempt in range(1, 4):
+    for attempt in range(1, 6):
         tmp = Path(f"{out_zip}.partial")
         try:
             res = authenticate_live(
-                server_ip, device_id, private_key, stream=True, timeout=(30, 120)
+                server_ip,
+                device_id,
+                private_key,
+                stream=True,
+                timeout=(20, 60),
             )
             if res.status_code == 403:
                 print("Authentication denied:", res.text)
                 return 3
-            ctype = res.headers.get("Content-Type", "")
-            # Peek first bytes without buffering the whole body.
-            raw = res.raw
-            first = raw.read(2)
-            if first != b"PK" and "zip" not in ctype:
-                rest = first + raw.read()
+            ctype = (res.headers.get("Content-Type") or "").lower()
+            chunks = res.iter_content(64 * 1024)
+            first = next(chunks, b"")
+            if not first.startswith(b"PK") and "zip" not in ctype:
+                rest = first + b"".join(chunks)
                 text = rest.decode("utf-8", errors="replace")
                 print("Authentication:", text or res.reason)
                 return 0 if res.ok else 1
+            wrote = 0
             with tmp.open("wb") as fh:
                 if first:
                     fh.write(first)
-                while True:
-                    chunk = raw.read(256 * 1024)
+                    wrote += len(first)
+                for chunk in chunks:
                     if not chunk:
-                        break
+                        continue
                     fh.write(chunk)
+                    wrote += len(chunk)
+            if wrote < 1_000_000 and "zip" in ctype:
+                raise OSError(f"ZIP too small ({wrote} bytes) — incomplete download")
             tmp.replace(out_zip)
-            print(f"UPDATE_ZIP={out_zip} (attempt {attempt})")
+            print(f"UPDATE_ZIP={out_zip} bytes={wrote} (attempt {attempt})")
             return 10
         except (requests.RequestException, OSError) as exc:
             last_err = str(exc)
@@ -202,8 +210,8 @@ def main() -> int:
                 tmp.unlink(missing_ok=True)
             except OSError:
                 pass
-            if attempt < 3:
-                time.sleep(3 * attempt)
+            if attempt < 5:
+                time.sleep(2 * attempt)
     print(f"authenticate download failed after retries: {last_err}")
     return 1
 
